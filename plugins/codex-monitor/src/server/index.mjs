@@ -14,6 +14,7 @@ import {
   readGitDiff,
   readRunFiles,
   readSessionDetail,
+  resolveSession,
 } from "./codex-data.mjs";
 
 const resourceUri = "ui://codex-monitor/dashboard.html";
@@ -160,12 +161,25 @@ registerDashboardTool(
   "monitor_run_files",
   "Read a worker run's task specification, summary, and log tail.",
   z.object({
+    runId: z.string().optional(),
     metaFile: z.string().optional(),
     workDir: z.string().optional(),
     taskId: z.string().optional(),
     logTailLines: readLogLines,
   }),
   readRunFiles,
+);
+
+registerDashboardTool(
+  "monitor_resolve_session",
+  "Resolve a Codex session descriptor by runId or sessionId even when outside the recent session window.",
+  z.object({
+    workDir: z.string().optional(),
+    runId: z.string().optional(),
+    sessionId: z.string().optional(),
+    ...conversationScope,
+  }),
+  resolveSession,
 );
 
 await server.connect(new StdioServerTransport());

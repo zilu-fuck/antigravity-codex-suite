@@ -14,6 +14,9 @@ const logBytes = 128 * KiB;
 const logCache = new Map();
 const logAttributionCache = new Map();
 const localConversationDbCache = new Map();
+const sessionWalkCache = new Map();
+const sessionWalkInFlight = new Map();
+const sessionHeadIdCache = new Map();
 let conversationTitleCache;
 
 function homePath(codexHome) {
@@ -307,7 +310,7 @@ async function readLogAttribution(file, stat) {
     const cached = logAttributionCache.get(file);
     if (cached?.mtimeMs === mtimeMs && cached.size === size) return cached;
 
-    const head = await readHead(file, 4 * KiB);
+    const head = await readHead(file, 16 * KiB);
     const result = {
       mtimeMs, size,
       runId: head.match(/^\[CODEX-WORKER\][ \t]+RunId[ \t]*:[ \t]*(\S+)/m)?.[1] ?? null,
@@ -322,53 +325,145 @@ async function readLogAttribution(file, stat) {
   }
 }
 
-async function readRunHeadSessionId(logFile) {
-  return logFile ? (await readLogAttribution(logFile))?.sessionId ?? null : null;
+async function readRunHeadSessionId(logFile, expectedRunId = null) {
+  if (!logFile) return null;
+  const attr = await readLogAttribution(logFile);
+  if (!attr?.sessionId) return null;
+  if (expectedRunId && attr.runId && attr.runId !== expectedRunId) return null;
+  return attr.sessionId;
 }
 
 async function runWithFiles(record, logTailLines = 250) {
-  const [logFile, specFile, summaryFile] = await Promise.all(
+  const [rawLogFile, specFile, summaryFile] = await Promise.all(
     ['logFile', 'specFile', 'summaryFile'].map((field) => authorizedRunFile(record, field)),
   );
-  const [log, spec, summary, sessionId] = await Promise.all([
+  const logAttr = rawLogFile ? await readLogAttribution(rawLogFile) : null;
+  const logMismatch = Boolean(logAttr?.runId && record.run.runId && logAttr.runId !== record.run.runId);
+  const logFile = logMismatch ? null : rawLogFile;
+  const [log, spec, summary] = await Promise.all([
     readLogTail(logFile, logTailLines),
     specFile ? readHead(specFile, 32 * KiB).catch(() => null) : null,
     summaryFile ? readHead(summaryFile, 32 * KiB).catch(() => null) : null,
-    record.run.sessionId ?? readRunHeadSessionId(logFile),
   ]);
+  const sessionId = record.run.sessionId ?? (logMismatch ? null : logAttr?.sessionId ?? null);
   return { ...record.run, ...log, spec, summary, sessionId };
 }
 
-export async function readRunFiles({ codexHome, metaFile, workDir, taskId, logTailLines } = {}) {
+export async function readRunFiles({ codexHome, runId, metaFile, workDir, taskId, logTailLines } = {}) {
   const records = await preparedRuns(homePath(codexHome), workDir);
   const requestedPath = metaFile ? path.resolve(workDir || '.', metaFile) : null;
-  const match = records.find(({ run, records: sources }) => {
-    if (requestedPath) return sources.some((source) => samePath(source.file, requestedPath) || samePath(source.run.metaFile, requestedPath));
-    if (!workDir && !taskId) return false;
-    return (!taskId || run.taskId === taskId) && (!workDir || samePath(run.workDir, path.resolve(workDir)));
-  });
+  const match = string(runId)
+    ? records.find(({ run }) => run.runId === runId)
+    : records.find(({ run, records: sources }) => {
+        if (requestedPath) return sources.some((source) => samePath(source.file, requestedPath) || samePath(source.run.metaFile, requestedPath));
+        if (!workDir && !taskId) return false;
+        return (!taskId || run.taskId === taskId) && (!workDir || samePath(run.workDir, path.resolve(workDir)));
+      });
   if (!match) throw new Error('No indexed run or matching workspace task metadata was found.');
   return runWithFiles(match, logTailLines);
 }
 
 const sessionScanCount = 30;
 
+async function walkSessionFiles(root) {
+  if (!root) return { files: [], byId: new Map(), walkedAt: Date.now() };
+  const pending = sessionWalkInFlight.get(root);
+  if (pending) return pending;
+  const run = (async () => {
+    const files = [];
+    const byId = new Map();
+    const directories = [root];
+    while (directories.length) {
+      const directory = directories.pop();
+      const entries = await directoryEntries(directory);
+      for (const entry of entries) {
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) directories.push(file);
+        if (!entry.isFile() || path.extname(entry.name) !== '.jsonl') continue;
+        const stat = await fs.lstat(file).catch(() => null);
+        if (stat?.isFile()) files.push({ file, mtimeMs: stat.mtimeMs, size: stat.size });
+      }
+    }
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+    for (const { file } of files) {
+      const id = sessionIdFromFile(file)?.toLowerCase();
+      if (id && !byId.has(id)) byId.set(id, file);
+    }
+    const result = { files, byId, walkedAt: Date.now() };
+    sessionWalkCache.delete(root);
+    sessionWalkCache.set(root, result);
+    if (sessionWalkCache.size > 16) sessionWalkCache.delete(sessionWalkCache.keys().next().value);
+    return result;
+  })();
+  sessionWalkInFlight.set(root, run);
+  try {
+    return await run;
+  } finally {
+    if (sessionWalkInFlight.get(root) === run) sessionWalkInFlight.delete(root);
+  }
+}
+
 async function recentSessionFiles(root) {
-  if (!root) return [];
-  const files = [];
-  const directories = [root];
-  while (directories.length) {
-    const directory = directories.pop();
-    const entries = await directoryEntries(directory);
-    for (const entry of entries) {
-      const file = path.join(directory, entry.name);
-      if (entry.isDirectory()) directories.push(file);
-      if (!entry.isFile() || path.extname(entry.name) !== '.jsonl') continue;
-      const stat = await fs.lstat(file).catch(() => null);
-      if (stat?.isFile()) files.push({ file, mtimeMs: stat.mtimeMs });
+  return (await walkSessionFiles(root)).files.slice(0, sessionScanCount);
+}
+
+async function sessionHeadId(file, stat) {
+  const cached = sessionHeadIdCache.get(file);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.sessionId;
+  const handle = await fs.open(file, 'r');
+  try {
+    const state = await readSessionHead(handle, stat.size);
+    const id = state.sessionId?.toLowerCase() ?? null;
+    sessionHeadIdCache.delete(file);
+    sessionHeadIdCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, sessionId: id });
+    if (sessionHeadIdCache.size > 512) sessionHeadIdCache.delete(sessionHeadIdCache.keys().next().value);
+    return id;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function findSessionFileById(codexHome, targetId) {
+  const needle = string(targetId)?.toLowerCase();
+  const root = await scopedDirectory(codexHome, 'sessions');
+  if (!needle || !root) return null;
+
+  const verifyCandidate = async (candidate) => {
+    if (!candidate) return null;
+    try {
+      const safe = await sessionFile(codexHome, candidate);
+      const fromName = sessionIdFromFile(safe)?.toLowerCase();
+      if (fromName === needle) return safe;
+      const stat = await fs.stat(safe);
+      const id = await sessionHeadId(safe, stat);
+      return id === needle ? safe : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const cached = sessionWalkCache.get(root);
+  if (cached?.byId.has(needle)) {
+    const verified = await verifyCandidate(cached.byId.get(needle));
+    if (verified) return verified;
+  }
+
+  const walk = await walkSessionFiles(root);
+  if (walk.byId.has(needle)) {
+    const verified = await verifyCandidate(walk.byId.get(needle));
+    if (verified) return verified;
+  }
+
+  for (const entry of walk.files) {
+    if (sessionIdFromFile(entry.file)) continue;
+    const id = await sessionHeadId(entry.file, entry).catch(() => null);
+    if (id) walk.byId.set(id, entry.file);
+    if (id === needle) {
+      const verified = await verifyCandidate(entry.file);
+      if (verified) return verified;
     }
   }
-  return files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file)).slice(0, sessionScanCount);
+  return null;
 }
 
 function parseRecords(text) {
@@ -940,6 +1035,11 @@ function fitSnapshot(snapshot) {
     activeRun.summary = fitString(activeRun.summary, 56_000);
   }
   const { runs, sessions } = snapshot;
+  const activeSessionId = snapshot.activeRun?.sessionId?.toLowerCase();
+  const orderedSessions = activeSessionId
+    ? [...sessions.filter((session) => session.sessionId?.toLowerCase() === activeSessionId),
+       ...sessions.filter((session) => session.sessionId?.toLowerCase() !== activeSessionId)]
+    : sessions;
   snapshot.runs = [];
   snapshot.sessions = [];
   let size = jsonSize(snapshot);
@@ -947,9 +1047,9 @@ function fitSnapshot(snapshot) {
     snapshot.activeRun = null;
     size = jsonSize(snapshot);
   }
-  // Keep both lists useful even if one contains unusually large metadata entries.
-  for (let index = 0; index < Math.max(runs.length, sessions.length); index++) {
-    for (const [row, list] of [[runs[index], snapshot.runs], [sessions[index], snapshot.sessions]]) {
+  // Keep both lists useful and protect activeRun's matching session from tail eviction.
+  for (let index = 0; index < Math.max(runs.length, orderedSessions.length); index++) {
+    for (const [row, list] of [[runs[index], snapshot.runs], [orderedSessions[index], snapshot.sessions]]) {
       if (!row) continue;
       const bytes = jsonSize(row) + Number(list.length > 0);
       if (size + bytes > limit) continue;
@@ -1127,7 +1227,7 @@ async function readAntigravityTitles({ runs, sessions, conversationId, appDataDi
 async function attributeRuns(records, runToConv, sessionToConv) {
   await Promise.all(records.map(async (record) => {
     const { run } = record;
-    run.sessionId ??= await readRunHeadSessionId(await authorizedRunFile(record, 'logFile'));
+    run.sessionId ??= await readRunHeadSessionId(await authorizedRunFile(record, 'logFile'), run.runId);
     run.antigravityConversationId ??= runToConv.get(run.runId) ?? sessionToConv.get(run.sessionId?.toLowerCase()) ?? null;
   }));
   // A session logged by Antigravity wins over an indirect match from Worker metadata.
@@ -1137,6 +1237,100 @@ async function attributeRuns(records, runToConv, sessionToConv) {
       sessionToConv.set(sessionId, run.antigravityConversationId);
     }
   }
+}
+
+export async function resolveSession({
+  codexHome, workDir, runId, sessionId, conversationId, scope, antigravityAppDataDir, disableLiveConversationLookup = false,
+} = {}) {
+  const home = homePath(codexHome);
+  const appDataDir = antigravityAppDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR
+    || path.join(os.homedir(), '.gemini', 'antigravity');
+  const wantedRunId = string(runId);
+  const wantedSessionId = string(sessionId);
+  if (!wantedRunId && !wantedSessionId) return { session: null, reason: 'missing' };
+
+  const [records, { runToConv, sessionToConv }] = await Promise.all([
+    preparedRuns(home, workDir),
+    readAntigravityLinks(appDataDir),
+  ]);
+  await attributeRuns(records, runToConv, sessionToConv);
+
+  let matchedRun = null;
+  let targetSessionId = wantedSessionId;
+  if (wantedRunId) {
+    const match = records.find(({ run }) => run.runId === wantedRunId);
+    if (!match) return { session: null, reason: 'missing' };
+    matchedRun = match.run;
+    if (scope === 'current' && conversationId && matchedRun.antigravityConversationId !== conversationId) {
+      return { session: null, reason: 'conflict' };
+    }
+    targetSessionId = matchedRun.sessionId;
+    if (!targetSessionId) {
+      return { session: null, reason: matchedRun.status === 'running' ? 'pending' : 'missing' };
+    }
+  }
+
+  const file = await findSessionFileById(home, targetSessionId);
+  if (!file) {
+    return { session: null, reason: matchedRun?.status === 'running' ? 'pending' : 'missing' };
+  }
+
+  const [sample, index] = await Promise.all([
+    sessionSample(file).catch(() => null),
+    readSessionIndex(home),
+  ]);
+  if (!sample) return { session: null, reason: 'missing' };
+  const { state, mtimeMs } = sample;
+  const resolvedId = state.sessionId ?? sessionIdFromFile(file);
+  if (!resolvedId || resolvedId.toLowerCase() !== targetSessionId.toLowerCase()) {
+    return { session: null, reason: 'missing' };
+  }
+
+  let sessionConvId = sessionToConv.get(resolvedId.toLowerCase()) ?? null;
+  let parentId = state.parentThreadId?.toLowerCase();
+  const visited = new Set([resolvedId.toLowerCase()]);
+  for (let depth = 0; !sessionConvId && parentId && !visited.has(parentId) && depth < 8; depth++) {
+    visited.add(parentId);
+    sessionConvId = sessionToConv.get(parentId) ?? null;
+    if (sessionConvId) break;
+    const parentFile = await findSessionFileById(home, parentId);
+    const parentSample = parentFile ? await sessionSample(parentFile).catch(() => null) : null;
+    parentId = parentSample?.state?.parentThreadId?.toLowerCase() ?? null;
+  }
+
+  if (scope === 'current' && conversationId && sessionConvId !== conversationId) {
+    return { session: null, reason: 'conflict' };
+  }
+
+  const session = {
+    sessionId: resolvedId,
+    sessionPath: file,
+    threadName: index.get(resolvedId)?.threadName ?? null,
+    cwd: state.cwd,
+    firstUserPrompt: state.firstUserPrompt,
+    model: state.model,
+    effort: state.effort,
+    agentNickname: state.agentNickname,
+    parentThreadId: state.parentThreadId,
+    isSubagent: state.isSubagent,
+    antigravityConversationId: sessionConvId,
+    antigravityConversationTitle: null,
+    mtime: new Date(mtimeMs).toISOString(),
+    isActive: activeSession(state, mtimeMs),
+  };
+
+  if (sessionConvId) {
+    const titles = await readAntigravityTitles({
+      runs: matchedRun ? [matchedRun] : [],
+      sessions: [session],
+      conversationId,
+      appDataDir,
+      disableLiveConversationLookup,
+    });
+    session.antigravityConversationTitle = titles.get(sessionConvId) ?? null;
+  }
+
+  return { session, reason: null };
 }
 
 function attributeSessions(sessions, sessionToConv) {

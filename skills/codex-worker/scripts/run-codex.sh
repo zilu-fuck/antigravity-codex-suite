@@ -247,6 +247,7 @@ write_run_metadata() {
   payload="$(json_object \
     runId string "$RUN_ID" \
     taskId string "$TASK_ID" \
+    sessionId json "$SESSION_ID_JSON" \
     workDir string "$WORK_DIR" \
     specFile string "$SPEC_FILE" \
     summaryFile string "$SUMMARY_FILE" \
@@ -303,10 +304,17 @@ prune_global_runs() (
 )
 
 finish_run() {
-  local exit_code="$1" status=failed clock finished_at finished_ms duration_ms
+  local exit_code="$1" status=failed clock finished_at finished_ms duration_ms detected_sid
   trap - EXIT
   if [[ "$exit_code" -eq 0 ]]; then
     status=completed
+  fi
+  if [[ -z "$SESSION_ID" && -f "$LOG_FILE" ]]; then
+    detected_sid="$(sed -n -E '1,200s/^[Ss][Ee][Ss][Ss][Ii][Oo][Nn] [Ii][Dd]:[[:space:]]*([0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}).*/\1/p' "$LOG_FILE" | head -n 1 || true)"
+    if [[ -n "$detected_sid" ]]; then
+      SESSION_ID="$detected_sid"
+      SESSION_ID_JSON="$(json_string "$SESSION_ID")"
+    fi
   fi
   if clock="$(run_clock)"; then
     IFS=' ' read -r finished_at finished_ms <<< "$clock"
@@ -333,6 +341,8 @@ CONVERSATION_TITLE="$(lookup_antigravity_title "$CONVERSATION_ID")"
 CONVERSATION_ID_JSON="$(json_string_or_null "$CONVERSATION_ID")"
 PROJECT_ID_JSON="$(json_string_or_null "$PROJECT_ID")"
 CONVERSATION_TITLE_JSON="$(json_string_or_null "$CONVERSATION_TITLE")"
+SESSION_ID=""
+SESSION_ID_JSON="null"
 
 CLOCK="$(run_clock)"
 IFS=' ' read -r STARTED_AT STARTED_MS <<< "$CLOCK"
@@ -359,7 +369,19 @@ set +e
 (
   cd -- "$WORK_DIR" || exit
   "$CODEX_BIN" "${ARGS[@]}" < "$SPEC_FILE"
-) 2>&1 | tee -a "$LOG_FILE"
+) 2>&1 | {
+  live_sid=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" >> "$LOG_FILE"
+    if [[ -z "$live_sid" && "$line" =~ ^[Ss][Ee][Ss][Ss][Ii][Oo][Nn][[:space:]][Ii][Dd]:[[:space:]]*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})([[:space:]]|$) ]]; then
+      live_sid="${BASH_REMATCH[1]}"
+      SESSION_ID="$live_sid"
+      SESSION_ID_JSON="$(json_string "$live_sid")"
+      write_run_metadata running null null null || true
+    fi
+  done
+}
 EXIT_CODE="${PIPESTATUS[0]}"
 set -e
 

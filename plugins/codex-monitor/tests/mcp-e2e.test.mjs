@@ -155,7 +155,7 @@ test("installs and serves the bundled MCP App from a temp directory without node
   const { tools } = await client.listTools();
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   const appTools = [
-    "monitor_snapshot", "monitor_session_detail", "monitor_git_diff", "monitor_run_files",
+    "monitor_snapshot", "monitor_session_detail", "monitor_git_diff", "monitor_run_files", "monitor_resolve_session",
   ];
   assert.deepEqual([...byName.keys()].sort(), ["open_codex_monitor", ...appTools].sort());
   const open = byName.get("open_codex_monitor");
@@ -223,11 +223,18 @@ test("installs and serves the bundled MCP App from a temp directory without node
   }
 
   const run = (await callTool(client, "monitor_run_files", {
-    metaFile, logTailLines: 20,
+    runId: "run-fixture", metaFile, logTailLines: 20,
   })).structuredContent;
   assert.equal(run.spec, "Task spec fixture");
   assert.equal(run.summary, "Codex summary fixture");
   assert.match(run.logTail, /Worker log fixture/);
+
+  const resolved = (await callTool(client, "monitor_resolve_session", {
+    workDir, runId: "run-fixture", scope: "grouped",
+  })).structuredContent;
+  assert.equal(resolved.reason, null);
+  assert.equal(resolved.session.sessionId, "session-fixture");
+  assert.equal(resolved.session.sessionPath, sessionPath);
 
   const detail = (await callTool(client, "monitor_session_detail", {
     sessionPath, maxItems: 10,

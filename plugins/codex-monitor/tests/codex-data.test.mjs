@@ -19,6 +19,7 @@ import {
   readGitDiff,
   readRunFiles,
   readSessionDetail,
+  resolveSession,
 } from "../src/server/codex-data.mjs";
 
 const runCommand = promisify(execFile);
@@ -903,4 +904,90 @@ test("attributes rename line counts to the new path", async (t) => {
   assert.equal(renamed.additions, 1);
   assert.equal(renamed.deletions, 0);
   assert.equal(files.find((file) => file.path === oldPath)?.additions, 10);
+});
+
+test("resolves sessions outside the top-30 window and guards against reused task logs and conflicts", async (t) => {
+  const { root, sessions, index, workDir, tasks } = await fixture(t);
+  const oldId = "019aaaaa-0000-7000-8000-000000000001";
+  const newId = "019bbbbb-0000-7000-8000-000000000002";
+  const oldSessionPath = path.join(sessions, `rollout-${oldId}.jsonl`);
+  await writeJsonl(oldSessionPath, [
+    rolloutEntry("session_meta", { id: oldId, cwd: workDir }),
+    rolloutEntry("response_item", { type: "message", role: "user", content: "Old parent prompt" }),
+  ]);
+  const veryOld = new Date(Date.now() - 120_000);
+  await utimes(oldSessionPath, veryOld, veryOld);
+
+  // Create 35 newer rollouts so oldSessionPath ranks at #36 (outside sessionScanCount = 30).
+  const newerTime = new Date(Date.now() - 10_000);
+  await Promise.all(Array.from({ length: 35 }, (_, idx) => {
+    const id = `019ccccc-0000-7000-8000-${String(idx + 1).padStart(12, "0")}`;
+    const file = path.join(sessions, `rollout-${id}.jsonl`);
+    return writeJsonl(file, [
+      rolloutEntry("session_meta", {
+        id, cwd: workDir, parent_thread_id: oldId, source: { subagent: { thread_spawn: { parent_thread_id: oldId } } },
+      }),
+    ]).then(() => utimes(file, newerTime, newerTime));
+  }));
+
+  const sharedLog = path.join(tasks, "shared-task-run.log");
+  const oldMeta = path.join(tasks, "shared-task.meta.json");
+  await Promise.all([
+    writeFile(sharedLog, `${"warning line\n".repeat(450)}[CODEX-WORKER] RunId   : run-new\nsession id: ${newId}\n`, "utf8"),
+    writeJson(oldMeta, {
+      runId: "run-old", taskId: "shared-task", sessionId: oldId, workDir, status: "completed",
+      startedAt: new Date(Date.now() - 90_000).toISOString(), logFile: sharedLog, metaFile: oldMeta,
+      antigravityConversationId: "conv-a",
+    }),
+    writeJson(path.join(index, "run-old.json"), {
+      runId: "run-old", taskId: "shared-task", workDir, status: "completed",
+      startedAt: new Date(Date.now() - 90_000).toISOString(), logFile: sharedLog, metaFile: oldMeta,
+      antigravityConversationId: "conv-a",
+    }),
+    writeJson(path.join(index, "run-new.json"), {
+      runId: "run-new", taskId: "shared-task", workDir, status: "completed",
+      startedAt: new Date(Date.now() - 5_000).toISOString(), logFile: sharedLog, metaFile: oldMeta,
+      antigravityConversationId: "conv-b",
+    }),
+    writeJson(path.join(index, "run-running-pending.json"), {
+      runId: "run-running-pending", taskId: "pending-task", workDir, status: "running",
+      pid: process.pid, startedAt: new Date().toISOString(),
+    }),
+  ]);
+
+  // Snapshot shows newer rollouts, pushing oldId out of the top-30 session list.
+  const snap = await monitorSnapshot({ workDir, runId: "run-old", scope: "grouped" });
+  assert.equal(snap.sessions.length, 30);
+  assert.equal(snap.sessions.some((s) => s.sessionId === oldId), false);
+  // Overwritten log must NOT pollute run-old's sessionId or logTail!
+  assert.equal(snap.activeRun.runId, "run-old");
+  assert.equal(snap.activeRun.logTail, "");
+
+  // Reused taskId with explicit runId selects exact run and resolves session beyond rank #30.
+  const exactOld = await readRunFiles({ workDir, runId: "run-old" });
+  assert.equal(exactOld.runId, "run-old");
+  assert.equal(exactOld.logTail, "");
+  const exactNew = await readRunFiles({ workDir, runId: "run-new" });
+  assert.equal(exactNew.runId, "run-new");
+  assert.equal(exactNew.sessionId, newId);
+
+  const resolvedOld = await resolveSession({ workDir, runId: "run-old", scope: "grouped" });
+  assert.equal(resolvedOld.reason, null);
+  assert.equal(resolvedOld.session.sessionId, oldId);
+  assert.equal(resolvedOld.session.firstUserPrompt, "Old parent prompt");
+
+  // Scope conflict vs pending vs missing checks.
+  assert.equal((await resolveSession({ workDir, runId: "run-old", scope: "current", conversationId: "conv-other" })).reason, "conflict");
+  assert.equal((await resolveSession({ workDir, runId: "run-running-pending" })).reason, "pending");
+  assert.equal((await resolveSession({ workDir, sessionId: "019fffff-0000-7000-8000-000000000099" })).reason, "missing");
+
+  // Junction / symlink outside sessions root must never resolve.
+  const outside = path.join(root, "outside-sessions");
+  const escapedId = "019eeeee-0000-7000-8000-000000000005";
+  await mkdir(outside, { recursive: true });
+  await writeJsonl(path.join(outside, `rollout-${escapedId}.jsonl`), [
+    rolloutEntry("session_meta", { id: escapedId, cwd: workDir }),
+  ]);
+  await symlink(outside, path.join(sessions, "linked-outside"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await resolveSession({ sessionId: escapedId })).reason, "missing");
 });

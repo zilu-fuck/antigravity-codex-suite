@@ -48,6 +48,12 @@ const state = {
   drawerOpen: false,
   diffWorkspace: "",
   diffPinned: false,
+  resolvedSession: undefined,
+  resolvedTargetKey: "",
+  resolveReason: "",
+  resolveNextRetryAt: 0,
+  resolveVersion: 0,
+  resolveInFlight: undefined,
 };
 let toolQueue = Promise.resolve();
 let queuedTools = 0;
@@ -202,7 +208,12 @@ function currentRun() {
     run = active;
   }
   if (run && runKey(run) === state.runFilesKey && state.runFiles) {
-    return { ...run, ...state.runFiles, ...((run === active) ? active : {}) };
+    return {
+      ...run,
+      ...state.runFiles,
+      sessionId: state.runFiles.sessionId ?? run.sessionId,
+      ...((run === active) ? active : {}),
+    };
   }
   return run;
 }
@@ -211,8 +222,36 @@ function sameSessionId(first, second) {
   return typeof first === "string" && typeof second === "string" && first.toLowerCase() === second.toLowerCase();
 }
 
+function resolveTargetKey(kind, id) {
+  return id ? JSON.stringify([state.scope, state.activeConversationId || "", kind, String(id).toLowerCase()]) : "";
+}
+
+function clearResolvedSession() {
+  state.resolveVersion++;
+  state.resolvedSession = undefined;
+  state.resolvedTargetKey = "";
+  state.resolveReason = "";
+  state.resolveNextRetryAt = 0;
+  state.resolveInFlight = undefined;
+}
+
+function resolvedSessionForRun(run) {
+  if (!state.resolvedSession || !run) return undefined;
+  if (state.scope === "current" && state.resolvedSession.antigravityConversationId !== state.activeConversationId) return undefined;
+  if (run.sessionId && sameSessionId(state.resolvedSession.sessionId, run.sessionId)) return state.resolvedSession;
+  if (state.resolvedTargetKey && state.resolvedTargetKey === resolveTargetKey("run", runKey(run))) return state.resolvedSession;
+  return undefined;
+}
+
 function sessionById(id) {
-  return state.snapshot?.sessions?.find((session) => sameSessionId(session.sessionId, id));
+  if (!id) return undefined;
+  const inSnapshot = state.snapshot?.sessions?.find((session) => sameSessionId(session.sessionId, id));
+  if (inSnapshot) return inSnapshot;
+  if (state.resolvedSession && sameSessionId(state.resolvedSession.sessionId, id)
+    && (state.scope !== "current" || state.resolvedSession.antigravityConversationId === state.activeConversationId)) {
+    return state.resolvedSession;
+  }
+  return undefined;
 }
 
 
@@ -571,6 +610,7 @@ function changeScope(scope, conversationId) {
   state.scope = next;
   state.activeConversationId = conversationId;
   state.contextVersion++;
+  clearResolvedSession();
   if (inventoryChanged) state.snapshot = undefined;
   if (next === "current") {
     state.selection = "run";
@@ -1168,7 +1208,13 @@ function renderTimeline() {
   $("timeline-empty").hidden = Boolean(detail);
   $("session-detail").hidden = !detail;
   const run = currentRun();
-  const empty = state.session ? "正在读取时间线…" : run ? "最近的本地会话中暂无此派工的对话记录。"
+  const resolveKey = run ? resolveTargetKey("run", runKey(run)) : "";
+  const resolving = Boolean(resolveKey && (state.resolveInFlight?.key === resolveKey || state.resolveReason === "pending"));
+  const empty = state.session ? "正在读取时间线…"
+    : resolving ? "正在定位此派工关联的 Codex 会话…"
+    : run && state.resolveReason === "conflict" ? "此派工对应的会话不属于当前选定的 Antigravity 对话范围。"
+    : run && state.resolveReason === "missing" ? "未找到此派工对应的本地 Codex 会话记录。"
+    : run ? "最近的本地会话中暂无此派工的对话记录。"
     : state.snapshot ? "选择派工或会话查看对话。" : state.connectionError ? "未连接到 Antigravity。" : "正在读取派工和会话…";
   write($("timeline-empty-text"), state.sessionError || empty);
   $("thread-console").hidden = !run || Boolean(state.session && !state.sessionError);
@@ -1257,11 +1303,74 @@ function loadSession({ earlier = false } = {}) {
   return request.promise;
 }
 
+function resolveSelectedSession({ kind, run, sessionId, manual = false }) {
+  const targetId = kind === "run" ? runKey(run) : sessionId;
+  const key = resolveTargetKey(kind, targetId);
+  if (!state.ready || !key) return Promise.resolve();
+  if (state.resolveInFlight?.key === key) return state.resolveInFlight.promise;
+  if (!manual && state.resolvedTargetKey === key) {
+    if (state.resolvedSession) return Promise.resolve();
+    if (state.resolveReason && state.resolveReason !== "pending") return Promise.resolve();
+    if (state.resolveReason === "pending" && Date.now() < state.resolveNextRetryAt) return Promise.resolve();
+  }
+  const version = state.resolveVersion;
+  const contextVersion = state.contextVersion;
+  const args = {
+    workDir: (kind === "run" ? run?.workDir : undefined) || state.workDir || undefined,
+    runId: kind === "run" && run?.runId && run.runId !== run.metaFile ? run.runId : undefined,
+    sessionId: kind === "run" ? run?.sessionId || undefined : sessionId,
+    conversationId: state.activeConversationId || undefined,
+    scope: state.scope,
+  };
+  if (!args.runId && !args.sessionId) {
+    state.resolvedTargetKey = key;
+    state.resolvedSession = undefined;
+    state.resolveReason = run?.status === "running" ? "pending" : "missing";
+    state.resolveNextRetryAt = state.resolveReason === "pending" ? Date.now() + 2000 : 0;
+    return Promise.resolve();
+  }
+  const request = { key, version };
+  request.promise = callTool("monitor_resolve_session", args)
+    .then((result) => {
+      if (state.closed || version !== state.resolveVersion || contextVersion !== state.contextVersion) return;
+      state.resolvedTargetKey = key;
+      if (result?.session) {
+        state.resolvedSession = result.session;
+        state.resolveReason = "";
+        state.resolveNextRetryAt = 0;
+        if (state.noticeSource === "session") setNotice("");
+      } else {
+        state.resolvedSession = undefined;
+        state.resolveReason = result?.reason || "missing";
+        state.resolveNextRetryAt = state.resolveReason === "pending" ? Date.now() + 2000 : 0;
+      }
+    })
+    .catch(() => {
+      if (state.closed || version !== state.resolveVersion || contextVersion !== state.contextVersion) return;
+      state.resolvedTargetKey = key;
+      state.resolvedSession = undefined;
+      state.resolveReason = "pending";
+      state.resolveNextRetryAt = Date.now() + 3000;
+    })
+    .finally(() => {
+      if (state.resolveInFlight === request) state.resolveInFlight = undefined;
+      if (state.closed || version !== state.resolveVersion || contextVersion !== state.contextVersion) return;
+      render();
+      if (state.tab === "sessions" && state.session && !state.timeline) void loadSession();
+    });
+  state.resolveInFlight = request;
+  renderTimeline();
+  return request.promise;
+}
+
 function selectSession(session) {
   state.chosenSession = session;
   state.pendingSession = undefined;
   state.followRun = false;
   state.selection = "session";
+  state.resolvedTargetKey = resolveTargetKey("session", session?.sessionId || session?.sessionPath);
+  state.resolvedSession = session || undefined;
+  state.resolveReason = "";
   setTab("sessions");
   closeDrawerAfterSelection();
 }
@@ -1274,15 +1383,27 @@ function syncSelection() {
       state.pendingSession = undefined;
       state.chosenSession = found;
       state.selection = "session";
+      state.resolvedSession = found;
+      state.resolvedTargetKey = resolveTargetKey("session", found.sessionId);
+      state.resolveReason = "";
       if (state.noticeSource === "session") setNotice("");
-    } else if (state.snapshot && !state.missingSessionNotified) {
+    } else if (state.snapshot && !state.missingSessionNotified
+      && state.resolvedTargetKey === resolveTargetKey("session", state.pendingSession)
+      && state.resolveReason && state.resolveReason !== "pending") {
       state.missingSessionNotified = true;
-      setNotice("请求的会话未出现在最近的会话列表里。", false, "session");
+      const message = state.resolveReason === "conflict"
+        ? "请求的会话不属于当前对话范围。" : "未找到请求的 Codex 会话记录。";
+      setNotice(message, false, "session");
     }
   }
   if (state.selection === "run") {
     const run = currentRun();
-    session = sessionById(run?.sessionId);
+    session = sessionById(run?.sessionId) || resolvedSessionForRun(run);
+    if (session && run) {
+      state.resolvedSession = session;
+      state.resolvedTargetKey = resolveTargetKey("run", runKey(run));
+      state.resolveReason = "";
+    }
     if (!run && state.snapshot && !state.selectedRun && !state.pendingSession && state.followRun) {
       state.chosenSession = state.snapshot.sessions?.[0];
       if (state.chosenSession) state.selection = "session";
@@ -1293,6 +1414,9 @@ function syncSelection() {
   if (state.selection === "session") {
     const chosen = state.chosenSession;
     session = (chosen && state.snapshot?.sessions?.find((item) => item.sessionPath === chosen.sessionPath))
+      || (chosen && state.resolvedSession && chosen.sessionPath === state.resolvedSession.sessionPath
+        && (state.scope !== "current" || state.resolvedSession.antigravityConversationId === state.activeConversationId)
+        ? state.resolvedSession : undefined)
       || (state.scope === "current" ? undefined : chosen)
       || (!state.pendingSession ? state.snapshot?.sessions?.[0] : undefined);
     state.chosenSession = session;
@@ -1826,6 +1950,7 @@ function loadRunFiles(run) {
   const request = { key, version: state.runVersion };
   const stillSelected = () => request.version === state.runVersion && key === runKey(currentRun());
   request.promise = callTool("monitor_run_files", {
+    runId: run.runId && run.runId !== run.metaFile ? run.runId : undefined,
     metaFile: run.metaFile || undefined, workDir: run.workDir || undefined, taskId: run.taskId || undefined,
     logTailLines: 250,
   }).then((files) => {
@@ -1839,7 +1964,7 @@ function loadRunFiles(run) {
     if (state.runLoading === request) state.runLoading = undefined;
     if (stillSelected()) {
       render();
-      if (state.tab === "sessions" && state.session && !state.timeline) void loadSession();
+      void loadCurrentView();
     }
   });
   state.runLoading = request;
@@ -1862,6 +1987,7 @@ function selectRun(run) {
     state.runFiles = undefined;
     state.runFilesKey = "";
     state.runLoading = undefined;
+    clearResolvedSession();
     state.stickToLog = true;
     state.manualLogLock = false;
     state.logScroll = 0;
@@ -1870,7 +1996,7 @@ function selectRun(run) {
   if (state.noticeSource === "run" || state.noticeSource === "session") setNotice("");
   render();
   closeDrawerAfterSelection();
-  void loadCurrentView();
+  void loadCurrentView({ manual: true });
 }
 
 function loadCurrentView({ manual = false, poll = false } = {}) {
@@ -1880,6 +2006,11 @@ function loadCurrentView({ manual = false, poll = false } = {}) {
   const runNeedsFiles = run && runKey(run) !== runKey(state.snapshot.activeRun)
     && (state.runFilesKey !== runKey(run) || (state.tab === "runs" || state.tab === "spec") && (manual || (poll && run.status === "running")));
   if (runNeedsFiles && (state.selection === "run" || state.tab === "runs" || state.tab === "spec")) void loadRunFiles(run);
+  if (state.pendingSession && !sessionById(state.pendingSession)) {
+    void resolveSelectedSession({ kind: "session", sessionId: state.pendingSession, manual });
+  } else if (state.selection === "run" && run && !session && !runNeedsFiles) {
+    void resolveSelectedSession({ kind: "run", run, manual });
+  }
   if (state.tab === "sessions" && session && (!state.timeline || manual || session.mtime !== state.sessionMtime)) return loadSession();
   if (state.tab === "diff" && (manual || !state.diff || (poll && activeWork()))) return loadDiff();
 }
@@ -2077,11 +2208,13 @@ document.addEventListener("visibilitychange", () => {
 function applyInitialView(tab) {
   if (state.manualTab) return;
   if (tab === "quota") $("quota").open = true;
-  if (state.pendingSession || tab === "sessions") {
+  if (state.pendingSession || (tab === "sessions" && !state.selectedRun)) {
     state.selection = "session";
     state.followRun = false;
   } else if (tab === "runs" || tab === "diff") {
     state.followRun = false;
+  } else if (tab === "sessions" && state.selectedRun) {
+    state.followRun = true;
   }
   if (["runs", "sessions", "diff"].includes(tab)) changeTab(tab);
   else if (state.pendingSession) changeTab("sessions");
@@ -2099,8 +2232,12 @@ app.ontoolinput = ({ arguments: args = {} }) => {
     state.requestedRunId = args.runId;
     state.chosenRun = undefined;
     state.selection = "run";
+    clearResolvedSession();
   }
-  if (typeof args.sessionId === "string") state.pendingSession = args.sessionId;
+  if (typeof args.sessionId === "string") {
+    state.pendingSession = args.sessionId;
+    clearResolvedSession();
+  }
   state.missingSessionNotified = false;
   applyInitialView(args.tab);
   render();

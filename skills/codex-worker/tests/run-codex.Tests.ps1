@@ -71,12 +71,14 @@ if ($running.status -ne "running" -or $null -ne $running.exitCode -or
     throw "Both metadata files should describe a running job before Codex exits."
 }
 
+[Console]::Out.WriteLine("session id: 01999999-9999-7999-8999-999999999999")
 [Console]::Out.WriteLine("mock stdout")
 [Console]::Error.WriteLine("mock stderr")
 $deadline = [DateTime]::UtcNow.AddSeconds(5)
 do {
     $log = Get-Content -Raw -Encoding UTF8 -LiteralPath $running.logFile
-    if ($log -match 'mock stdout' -and $log -match 'mock stderr') {
+    $liveMeta = Get-Content -Raw -Encoding UTF8 -LiteralPath $meta | ConvertFrom-Json
+    if ($log -match 'mock stdout' -and $log -match 'mock stderr' -and $liveMeta.sessionId -eq "01999999-9999-7999-8999-999999999999") {
         [Console]::Out.WriteLine("mock live telemetry verified")
         if ($env:MOCK_CODEX_EXIT -eq "0" -and $taskId -ne "001-no-summary") {
             Set-Content -Encoding ASCII -LiteralPath $summary -Value "mock summary"
@@ -85,7 +87,7 @@ do {
     }
     Start-Sleep -Milliseconds 25
 } while ([DateTime]::UtcNow -lt $deadline)
-throw "Codex output was not visible in the log while the mock was still running."
+throw "Codex output or live sessionId was not visible while the mock was still running."
 '@
 
     # Fill the index so the oldest finished entry must yield to a new run.
@@ -151,6 +153,7 @@ throw "Codex output was not visible in the log while the mock was still running.
         Assert-True ($metadata.status -eq $expectedStatus -and $metadata.exitCode -eq $expectedExit) "Incorrect final status or exit code for $taskId."
         Assert-True ($null -ne $metadata.durationMs -and $metadata.durationMs -ge 0 -and $null -ne $metadata.finishedAt) "Missing or invalid timing for $taskId."
         Assert-True ($metadata.taskId -eq $taskId -and $metadata.logFile -eq $logFile -and $metadata.metaFile -eq $metaFile) "Incorrect metadata paths for $taskId."
+        Assert-True ($metadata.sessionId -eq "01999999-9999-7999-8999-999999999999") "Missing or incorrect persisted sessionId for $taskId."
         $expectedAttribution = @{
             antigravityConversationId = $case.ConversationId
             antigravityProjectId = $case.ProjectId

@@ -244,6 +244,7 @@ $globalMetaFile = Join-Path $globalRunsDir "$runId.json"
 $runMetadata = [ordered]@{
     runId = $runId
     taskId = $taskId
+    sessionId = $null
     antigravityConversationId = if ($conversationId) { $conversationId } else { $null }
     antigravityProjectId = if ($projectId) { $projectId } else { $null }
     antigravityConversationTitle = $conversationTitle
@@ -345,6 +346,15 @@ try {
     $specContent | & $codexExe @codexArgs 2>&1 | ForEach-Object {
         $text = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
         Write-LogLine $text
+        if (-not $runMetadata.sessionId -and $text -imatch '^session id:[ \t]*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b') {
+            $runMetadata.sessionId = $Matches[1]
+            try {
+                Write-RunMetadata
+            }
+            catch {
+                # Non-fatal: finalization or log head read still recovers sessionId.
+            }
+        }
     }
     $exitCode = $global:LASTEXITCODE
 
