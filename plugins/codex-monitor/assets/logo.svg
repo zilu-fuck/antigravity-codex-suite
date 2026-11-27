@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Codex Monitor">
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="#112722" stroke="#43b98d" stroke-width="3"/>
+  <path d="m39 44 19 19-19 19" fill="none" stroke="#f3fff9" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M72 82h18" fill="none" stroke="#6cf0b8" stroke-width="8" stroke-linecap="round"/>
+</svg>

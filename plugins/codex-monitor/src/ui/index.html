@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Monitor</title>
+  <!-- INLINE_STYLES -->
+</head>
+<body>
+  <main class="monitor" aria-label="Codex Monitor">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true" hidden></div>
+    <aside id="sidebar" class="sidebar" aria-label="派工和会话">
+      <div class="rail-header">
+        <h1><span class="brand-mark">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4 4 4-4 4m5 0h5"/></svg>
+        </span>Codex Monitor</h1>
+        <button id="sidebar-close" class="icon-button" type="button" aria-controls="sidebar" aria-label="收起任务和会话列表" title="收起列表">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg>
+        </button>
+      </div>
+      <div class="rail-search">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input id="session-search" class="search" type="search" placeholder="搜索任务或会话…" aria-label="搜索任务或会话">
+      </div>
+      <div class="rail-scope">
+        <div id="scope-switch" class="scope-switch" role="group" aria-label="列表显示范围">
+          <button type="button" data-scope="current" aria-pressed="false" hidden>当前对话</button>
+          <button type="button" data-scope="grouped" aria-pressed="true">按对话分组</button>
+          <button type="button" data-scope="all" aria-pressed="false">全部</button>
+        </div>
+        <p id="conversation-badge" class="conversation-badge quiet ellipsis" hidden></p>
+      </div>
+      <div class="rail-content">
+        <div id="flat-lists" hidden>
+          <section aria-labelledby="runs-heading">
+            <h2 id="runs-heading">派工任务</h2>
+            <ul id="run-list" class="rail-list" aria-label="派工任务"></ul>
+            <p id="run-list-empty" class="quiet"></p>
+          </section>
+          <section aria-labelledby="sessions-heading">
+            <h2 id="sessions-heading">本地会话</h2>
+            <ul id="session-list" class="rail-list" aria-label="Codex 会话"></ul>
+            <p id="session-empty" class="quiet" hidden></p>
+          </section>
+        </div>
+        <div id="conversation-groups" class="conversation-groups"></div>
+        <p id="conversation-groups-empty" class="quiet rail-empty">等待读取…</p>
+        <div id="current-conversation-empty" class="rail-empty" hidden>
+          <p>当前反重力对话暂未调用过 Codex</p>
+          <div class="rail-empty-actions">
+            <button type="button" data-scope="grouped">按对话分组</button>
+            <button type="button" data-scope="all">全部</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div id="stage" class="stage">
+      <header class="header">
+        <div class="heading">
+          <button id="sidebar-toggle" class="icon-button rail-toggle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="展开任务和会话列表" title="展开列表">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg>
+          </button>
+          <button id="active-title-trigger" class="selection-heading" type="button" aria-controls="sidebar" aria-expanded="false">
+            <span id="active-title" class="ellipsis">Codex Monitor</span>
+          </button>
+          <span id="active-workspace" class="quiet ellipsis" hidden></span>
+          <span id="run-status" class="status"><span class="dot" aria-hidden="true"></span><span id="run-status-text">连接中</span></span>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Codex Monitor 视图">
+          <button id="tab-sessions" type="button" role="tab" aria-selected="true" aria-controls="panel-sessions" data-tab="sessions">对话</button>
+          <button id="tab-runs" type="button" role="tab" aria-selected="false" aria-controls="panel-runs" tabindex="-1" data-tab="runs">日志</button>
+          <button id="tab-spec" type="button" role="tab" aria-selected="false" aria-controls="panel-spec" tabindex="-1" data-tab="spec">契约</button>
+          <button id="tab-diff" type="button" role="tab" aria-selected="false" aria-controls="panel-diff" tabindex="-1" data-tab="diff">改动<span id="diff-count" class="tab-count" hidden></span></button>
+        </div>
+        <div id="header-controls" class="controls">
+          <details id="quota" class="quota">
+            <summary aria-label="查看 Codex 额度详情" title="查看 Codex 额度详情">
+              <span class="quota-pill">5h <strong id="quota-primary">—</strong></span>
+              <span class="quota-pill">7d <strong id="quota-secondary">—</strong></span>
+            </summary>
+            <div class="quota-popover" id="quota-popover">
+              <div id="quota-details">暂无额度记录</div>
+            </div>
+          </details>
+          <button id="quota-refresh" class="icon-button" type="button" aria-label="刷新实时额度" title="刷新实时额度" disabled>
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h3l2-4 2.5 8 1.8-4H14"/></svg>
+          </button>
+          <button id="refresh" class="icon-button" type="button" aria-label="刷新面板" title="刷新面板" disabled>
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.7 5.7 0 1 0 13 11m.5-8v3.5H10"/></svg>
+          </button>
+          <button id="auto-refresh" class="auto" type="button" aria-pressed="true" title="运行中每 1.5 秒，空闲时每 4 秒刷新">自动 1.5s</button>
+        </div>
+      </header>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section id="panel-sessions" class="panel thread-panel" role="tabpanel" aria-labelledby="tab-sessions">
+        <div id="timeline-empty" class="empty">
+          <p id="timeline-empty-text">正在连接 Antigravity…</p>
+          <button id="thread-console" type="button" hidden>查看日志</button>
+        </div>
+        <div id="session-detail" hidden>
+          <div class="thread-tools reading-width">
+            <div class="chips" aria-label="时间线筛选" role="group">
+              <button type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" data-filter="messages" aria-pressed="false">消息</button>
+              <button type="button" data-filter="tools" aria-pressed="false">命令与工具</button>
+              <button type="button" data-filter="reasoning" aria-pressed="false">思考</button>
+            </div>
+            <button id="timeline-earlier" class="earlier" type="button" hidden>加载更早 ↑</button>
+          </div>
+          <div id="thread-scroll" class="thread-scroll" tabindex="0" aria-label="会话时间线">
+            <ol id="timeline" class="timeline reading-width"></ol>
+            <p id="timeline-filter-empty" class="empty reading-width" hidden>这里没有符合筛选条件的记录。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-runs" class="panel inspector-panel" role="tabpanel" aria-labelledby="tab-runs" hidden>
+        <p id="run-empty" class="empty">选择派工查看日志。</p>
+        <div id="run-panel" class="console reading-width" hidden>
+          <div id="log-controls" class="log-controls">
+            <input id="log-search" type="search" placeholder="筛选日志…" aria-label="筛选日志">
+            <span id="log-lines" class="quiet"></span>
+            <button id="log-follow" type="button" aria-pressed="true">跟随最新</button>
+          </div>
+          <div id="run-viewer" class="run-viewer">
+            <pre id="run-text" class="code-pane console-text" tabindex="0" aria-label="实时日志"></pre>
+            <button id="log-jump" class="jump" type="button" hidden>跳到底部</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-spec" class="panel inspector-panel" role="tabpanel" aria-labelledby="tab-spec" hidden>
+        <div class="reading-width spec-view">
+          <div class="subtabs" role="tablist" aria-label="运行资料">
+            <button id="run-tab-spec" role="tab" type="button" aria-selected="true" aria-controls="spec-content" data-view="spec">任务契约</button>
+            <button id="run-tab-summary" role="tab" type="button" aria-selected="false" aria-controls="spec-content" tabindex="-1" data-view="summary">Codex 原话</button>
+          </div>
+          <article id="spec-content" class="markdown spec-content" role="tabpanel" aria-labelledby="run-tab-spec"></article>
+        </div>
+      </section>
+
+      <section id="panel-diff" class="panel inspector-panel" role="tabpanel" aria-labelledby="tab-diff" hidden>
+        <div class="reading-width">
+          <div class="diff-summary">
+            <span id="diff-branch" class="diff-branch ellipsis" hidden></span>
+            <button id="diff-workspace-toggle" class="workspace-toggle" type="button" aria-controls="diff-form" aria-expanded="false">
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 5a1.4 1.4 0 0 1 1.4-1.4h3l1.4 1.4h5.2a1.4 1.4 0 0 1 1.4 1.4v5a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4z"/></svg>
+              <span id="diff-workspace-path" class="ellipsis">选择工作区</span>
+              <svg class="icon workspace-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+            </button>
+            <span id="diff-meta" class="diff-meta" hidden></span>
+            <button id="diff-toggle-all" type="button" hidden>全部展开</button>
+          </div>
+          <form id="diff-form" class="workspace" hidden>
+            <input id="work-dir" type="text" list="workspaces" placeholder="工作区完整路径" aria-label="工作区完整路径" spellcheck="false" autocomplete="off" required>
+            <datalist id="workspaces"></datalist>
+            <button id="diff-load" type="submit" disabled>查看改动</button>
+          </form>
+          <p id="diff-empty" class="empty">选择工作区查看 Git 改动。</p>
+          <div id="diff-result" hidden>
+            <p id="file-open-notice" class="quiet file-open-notice" role="status" hidden></p>
+            <ul id="diff-files" class="diff-files" aria-label="改动文件"></ul>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer" aria-label="当前记录信息">
+        <div id="footer-meta" class="footer-meta"></div>
+        <div id="actions" class="actions" hidden>
+          <button id="attach" type="button" hidden>附到提示</button>
+          <button id="analyze" type="button" hidden>让 Gemini 分析</button>
+        </div>
+      </footer>
+    </div>
+  </main>
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

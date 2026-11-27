@@ -1,0 +1,12 @@
+{
+  "name": "codex-monitor",
+  "displayName": "Codex Monitor",
+  "version": "0.1.0",
+  "description": "Watch Codex Worker runs, replay sessions, inspect workspace changes, and check Codex quota.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex Monitor，查看当前 Codex 执行情况",
+    "查看最近一次 Codex 会话的思考与命令明细",
+    "检查当前工作区的 Codex 改动并评估风险"
+  ]
+}
